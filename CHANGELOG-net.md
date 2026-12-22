@@ -3,10 +3,10 @@
 Releases of this fork are named after the upstream slot release they are built on, plus
 `-net.N`. Everything in upstream's [CHANGELOG.md](CHANGELOG.md) for that version is included.
 
-## Unreleased
+## [1.14.0-net.2](https://github.com/sjeongus/slot/releases/tag/v1.14.0-net.2)
 
 **SaveHub**, on a page of its own (General > Wi-Fi > SaveHub)
-- Pairs with [SaveHub](https://github.com/sjeongus/SaveHub) by a 6-digit code typed on screen. With Syncthing on, its address is found by itself.
+- Pairs with [SaveHub](https://github.com/sjeongus/SaveHub) by a 6-digit code typed on screen. With Syncthing on, its address is found by itself. Needs SaveHub 0.3.0 or newer.
 - Syncs through Syncthing, with the folders set up for you, or directly without it. Direct waits while a game runs, and never overwrites a save that changed in both places.
 
 ## [1.14.0-net.1](https://github.com/sjeongus/slot/releases/tag/v1.14.0-net.1)

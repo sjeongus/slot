@@ -1,7 +1,8 @@
 # slot, with Syncthing, Tailscale, RetroAchievements and RetroArch-compatible saves
 
 This is a fork of [slot-cfw/slot](https://github.com/slot-cfw/slot). It keeps `Saves/` and
-`States/` in step with your other devices through [Syncthing](https://syncthing.net), puts the
+`States/` in step with your other devices through [Syncthing](https://syncthing.net) or
+[SaveHub](https://github.com/sjeongus/SaveHub), puts the
 device on your [Tailscale](https://tailscale.com) tailnet, and earns
 [RetroAchievements](https://retroachievements.org), online or off. GBA saves and states are kept
 in RetroArch's layout, so they work with RetroArch on those devices. Over-the-air updates come
@@ -10,8 +11,8 @@ new upstream releases are merged in as they come.
 
 ## Using it
 
-Wi-Fi is upstream's: **General > Wi-Fi** turns it on and picks a network. This fork adds three
-rows to that page, **Achievements**, **Syncthing** and **Tailscale**. Each opens a page of its
+Wi-Fi is upstream's: **General > Wi-Fi** turns it on and picks a network. This fork adds four
+rows to that page, **Achievements**, **Syncthing**, **SaveHub** and **Tailscale**. Each opens a page of its
 own, drawn like the rest of the menu. Achievements stays on the page with Wi-Fi off, for
 offline play.
 
@@ -35,6 +36,34 @@ offline play.
    save from another device can't land under a running game, and the emulator keeps the CPU.
    Ejecting resumes them and rescans. With it on, slot keeps Wi-Fi up while a game runs, which
    upstream otherwise turns off to save power.
+
+### SaveHub
+
+[SaveHub](https://github.com/sjeongus/SaveHub) is a server you run at home that keeps saves in step
+between devices and emulators. slot (with SaveHub 0.3.0 or newer) can pair with it from
+**General > Wi-Fi > SaveHub**:
+
+1. Turn **SaveHub** on.
+2. In SaveHub's web page, add this handheld, choose RetroArch as its app, and choose **Pair slot**
+   to get a 6-digit code.
+3. Choose **Pair** and type the code. If Syncthing is on and already connected to SaveHub's
+   Syncthing, slot finds the address by itself; otherwise it asks for it first, such as
+   `192.168.1.10` (port 8080 unless you add another).
+
+Once paired, the page shows the **Status** and:
+
+- **Sync Now**.
+- **Sync Method**. **Syncthing** shares the folders SaveHub asks for, set up for you. **Direct**
+  sends saves to SaveHub itself, with no Syncthing. Pairing picks Syncthing if it is on.
+- **Pair Again**, if SaveHub moved or forgot this device, and **Disconnect**.
+
+Direct syncs when a cart comes out, when Wi-Fi connects, every five minutes on the shelf, and
+as slot turns off. It never replaces a save while a cart is in. If a save changed both here and
+elsewhere, neither is overwritten: the Status says so, and you choose one in SaveHub. Until then
+that game's save stays as it is here. A save deleted here is not deleted elsewhere.
+
+slot has no TLS, so the address must be plain `http://`. Saves and the pairing token cross your
+network unencrypted in Direct; away from home, use Tailscale's address for SaveHub.
 
 ### Saves and states (RetroArch format)
 
@@ -152,20 +181,27 @@ at boot, as it does any update file it finds there.
 Linking needs the radio to itself. When you start a link, Syncthing and Tailscale stop with
 upstream's Wi-Fi, and start again once it is back. Nothing to do by hand.
 
-On models whose BaseOS build has no Wi-Fi (the RG28XX), the Syncthing and Tailscale rows are
-hidden.
+On models whose BaseOS build has no Wi-Fi (the RG28XX), the Syncthing, SaveHub and Tailscale
+rows are hidden.
 
 ### Settings file
 
-Syncthing, Tailscale and Save Format are stored in `Config/net.txt`, which you can also edit on
+Syncthing, SaveHub, Tailscale and Save Format are stored in `Config/net.txt`, which you can also edit on
 a computer while slot is off:
 
 ```
 syncthing=on
 sync_in_game=off
+savehub=on
+savehub_address=192.168.1.10:8080
+savehub_method=direct
 tailscale=on
 save_format=retroarch
 ```
+
+Pairing adds `savehub_token` and `savehub_device`; the token is plain text on the card. What
+Direct last synced is in `Config/savehub/synced.txt`; deleting it only makes the next sync
+compare every save again.
 
 Wi-Fi networks are upstream's, in `Config/wifi.conf`. Earlier releases of this fork kept them in
 `net.txt` with network time and the time zone; those lines are now ignored, and General > Wi-Fi
@@ -193,11 +229,12 @@ Kept small on purpose, so upstream merges stay easy:
 | Where | What |
 |---|---|
 | `crates/slot-net/` | **New.** The thread that runs Syncthing and Tailscale and follows slot's Wi-Fi (`set_link`). |
+| `crates/slot-net/src/savehub.rs`, `sha256.rs` | **New.** Pairing and Direct sync with SaveHub. |
 | `crates/slot-net/src/tailscale.rs` | **New.** Runs `tailscaled`, reads `tailscale status`, logs in and out. |
 | `crates/slot-ach/` | **New.** RetroAchievements: rcheevos v12.5.0 (MIT, vendored), C glue, the offline layer, badges. |
 | `crates/slot-store/src/retroarch.rs` | **New.** RetroArch's save and state layout. |
 | `crates/slot-ui/src/net_pages.rs`, `notice.rs` | **New.** Status text, the info screen with a QR code, achievement notices. |
-| `crates/slot-ui/src/quick_menu.rs` | The new rows and their three pages; a `texts` field for their status. |
+| `crates/slot-ui/src/quick_menu.rs` | The new rows and their four pages; a `texts` field for their status. |
 | `crates/slot-ui/src/keyboard.rs`, `bitmaps.rs` | R2 for symbols, with upstream's R2 legend. |
 | `crates/slot-retro/src/libretro.rs`, `core.rs` | Keeps the core's memory map (`SET_MEMORY_MAPS`) for rcheevos. |
 | `crates/slot/src/emu.rs` | ~20 lines: an achievements session per game, run after each frame, reset after a state load or rewind. |
@@ -236,7 +273,7 @@ Conflicts, when they happen, are almost always in the lines listed above:
   New upstream rows go before them.
 - **`app.rs`**: keep the `net_rows!()` arms at the top of `quick_value`, `open_quick_row` and
   `change_setting`, the `| QuickRow::SaveFormat` arms, `hidden.extend(self.net_hidden())`,
-  and `net_wants_radio()` in `wifi_wanted`.
+  `hold_downloads()` in `insert`, and `net_wants_radio()` in `wifi_wanted`.
 - **`emu.rs`**: keep `cheevos.frame()` right after the core runs a frame, `cheevos_stale` set
   wherever a state is loaded, and `drop(cheevos)` before the worker returns.
 
@@ -253,3 +290,11 @@ for your computer:
 ```sh
 SLOT_TEST_SYNCTHING=/path/to/syncthing cargo test -p slot-net
 ```
+
+And against a real SaveHub, with a pairing code for a spare device in it:
+
+```sh
+SLOT_TEST_SAVEHUB=192.168.1.10:8080 SLOT_TEST_SAVEHUB_CODE=123456 cargo test -p slot-net real_savehub
+```
+
+The host build's simulated SaveHub pairs with the code `123456`.

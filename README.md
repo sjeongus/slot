@@ -14,7 +14,7 @@
 
 # About this fork
 
-This is [slot](https://github.com/slot-cfw/slot) with **Syncthing, Tailscale and
+This is [slot](https://github.com/slot-cfw/slot) with **Syncthing, SaveHub, Tailscale and
 RetroAchievements** added.
 Everything else is upstream slot, Wi-Fi included, kept as close to it as possible so new releases
 merge in cleanly.
@@ -26,6 +26,8 @@ me without pulling the SD card. This fork adds:
   `Saves/` and `States/` in step with your other devices. The device ID shows as a QR code to
   scan from the Syncthing app. Syncing pauses while a game is running, so another device's save
   can't land under it.
+- **[SaveHub](https://github.com/sjeongus/SaveHub)**, under General > Wi-Fi. Pair with your own
+  SaveHub server by typing a code, and sync through it with or without Syncthing.
 - **RetroArch-compatible GBA saves and states.** Battery saves go to `Saves/mGBA/<game>.srm`, and
   states to `States/mGBA/<game>.state`, `.state1`, … and `.state.auto`, so they load in RetroArch
   on other devices and the other way round. On insert, slot resumes from the newest state,

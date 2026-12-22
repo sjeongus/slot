@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Json {
+    #[default]
     Null,
     Bool(bool),
     Num(f64),
@@ -46,6 +47,13 @@ impl Json {
         }
     }
 
+    pub fn as_num(&self) -> Option<f64> {
+        match self {
+            Json::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
     pub fn as_array(&self) -> Option<&[Json]> {
         match self {
             Json::Arr(a) => Some(a),
@@ -57,6 +65,32 @@ impl Json {
         match self {
             Json::Obj(m) => Some(m),
             _ => None,
+        }
+    }
+}
+
+/// Back to JSON text.
+impl std::fmt::Display for Json {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Json::Null => f.write_str("null"),
+            Json::Bool(b) => write!(f, "{b}"),
+            Json::Num(n) => write!(f, "{n}"),
+            Json::Str(s) => f.write_str(&quote(s)),
+            Json::Arr(a) => {
+                f.write_str("[")?;
+                for (i, v) in a.iter().enumerate() {
+                    write!(f, "{}{v}", if i > 0 { "," } else { "" })?;
+                }
+                f.write_str("]")
+            }
+            Json::Obj(m) => {
+                f.write_str("{")?;
+                for (i, (k, v)) in m.iter().enumerate() {
+                    write!(f, "{}{}:{v}", if i > 0 { "," } else { "" }, quote(k))?;
+                }
+                f.write_str("}")
+            }
         }
     }
 }
@@ -265,6 +299,12 @@ mod tests {
         assert!(Json::parse("{").is_none());
         assert!(Json::parse("[] x").is_none());
         assert_eq!(Json::parse(" [ ] "), Some(Json::Arr(vec![])));
+    }
+
+    #[test]
+    fn writing_back_round_trips() {
+        let j = Json::parse(r#"{"a":[1,-2.5,true,null,"x\"y"],"b":{}}"#).unwrap();
+        assert_eq!(Json::parse(&j.to_string()), Some(j));
     }
 
     #[test]

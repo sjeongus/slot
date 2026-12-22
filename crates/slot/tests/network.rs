@@ -7,7 +7,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::{app_booting_at, tmp_root_with_carts, CLOCK_IS_SET};
-use slot::app::{App, Phase};
+use slot::app::{App, KeyboardFor, Phase};
 use slot::wifi::{Fake, Wifi};
 use slot_input::{Action, Btn};
 use slot_net::{NetConfig, NetStatus, SyncState, WifiState};
@@ -90,13 +90,21 @@ fn wait(a: &mut App, what: &str, ok: impl Fn(&NetStatus) -> bool) -> NetStatus {
 }
 
 #[test]
-fn syncthing_tailscale_and_achievements_sit_under_wifi() {
+fn the_forks_pages_sit_under_wifi() {
     assert_eq!(
         QuickRow::WIFI.map(QuickRow::label),
-        ["Wi-Fi", "Network", "Achievements", "Syncthing", "Tailscale"]
+        [
+            "Wi-Fi",
+            "Network",
+            "Achievements",
+            "Syncthing",
+            "SaveHub",
+            "Tailscale"
+        ]
     );
     for (page, parent) in [
         (&QuickRow::SYNCTHING[..], &QuickRow::WIFI[..]),
+        (&QuickRow::SAVEHUB, &QuickRow::WIFI),
         (&QuickRow::TAILSCALE, &QuickRow::WIFI),
         (&QuickRow::ACHIEVEMENTS, &QuickRow::WIFI),
     ] {
@@ -158,6 +166,111 @@ fn syncthing_starts_once_slots_wifi_has_joined_and_switches_from_its_page() {
     assert_eq!(a.quick_menu(), Some(QuickRow::SyncDevice));
 }
 
+fn text(a: &App, row: QuickRow) -> String {
+    let texts = a.net_texts();
+    texts
+        .into_iter()
+        .find(|t| t.0 == row)
+        .unwrap_or_else(|| panic!("no text for {row:?}"))
+        .1
+}
+
+fn type_text(a: &mut App, text: &str) {
+    for ch in text.chars() {
+        let kb = a.keyboard().expect("a keyboard");
+        let at = kb
+            .rows()
+            .iter()
+            .enumerate()
+            .flat_map(|(r, caps)| caps.iter().enumerate().map(move |(c, cap)| (r, c, *cap)))
+            .find(|(_, _, cap)| kb.label(*cap) == ch.to_string())
+            .unwrap_or_else(|| panic!("no key {ch}"));
+        for _ in 0..8 {
+            if a.keyboard().unwrap().row() == at.0 {
+                break;
+            }
+            press(a, Btn::Down);
+        }
+        for _ in 0..16 {
+            if a.keyboard().unwrap().col() == at.1 {
+                break;
+            }
+            press(a, Btn::Right);
+        }
+        press(a, Btn::A);
+    }
+}
+
+#[test]
+fn savehub_pairs_from_its_page_by_address_and_code() {
+    let _g = serial();
+    let (d, mut a) = on_shelf(NetConfig::default(), Some(Fake::joined()));
+    wait(&mut a, "joined", |s| {
+        matches!(s.wifi, WifiState::Connected { .. })
+    });
+    open_wifi(&mut a);
+    select(&mut a, QuickRow::SaveHub);
+    assert_eq!(a.quick_value(QuickRow::SaveHub), Some(QuickValue::Off));
+    press(&mut a, Btn::A);
+    let shown = |a: &App| QuickRow::HubPower.shown(&a.hidden_rows());
+    assert_eq!(shown(&a), [QuickRow::HubPower, QuickRow::HubStatus]);
+    press(&mut a, Btn::A);
+    wait(&mut a, "on", |s| s.hub.on);
+    assert_eq!(
+        shown(&a),
+        [
+            QuickRow::HubPower,
+            QuickRow::HubStatus,
+            QuickRow::HubPair,
+            QuickRow::HubAddress
+        ]
+    );
+    assert_eq!(text(&a, QuickRow::HubStatus), "Not paired");
+
+    // With no Syncthing to find it through, the address comes first.
+    select(&mut a, QuickRow::HubPair);
+    press(&mut a, Btn::A);
+    assert_eq!(a.keyboard_for(), Some(&KeyboardFor::HubAddress));
+    press(&mut a, Btn::Start);
+    assert!(a.keyboard().unwrap().alert(), "an empty address is refused");
+    type_text(&mut a, "nas");
+    press(&mut a, Btn::Start);
+    assert_eq!(a.keyboard_for(), Some(&KeyboardFor::HubCode));
+    type_text(&mut a, "1234");
+    press(&mut a, Btn::Start);
+    assert!(a.keyboard().unwrap().alert(), "a short code is refused");
+    type_text(&mut a, "56");
+    press(&mut a, Btn::Start);
+    assert!(a.keyboard().is_none());
+    assert_eq!(a.quick_menu(), Some(QuickRow::HubStatus));
+    wait(&mut a, "paired", |s| {
+        s.hub.paired && matches!(s.hub.state, slot_net::HubState::Synced { .. })
+    });
+    assert_eq!(
+        shown(&a),
+        [
+            QuickRow::HubPower,
+            QuickRow::HubStatus,
+            QuickRow::HubSync,
+            QuickRow::HubMethod,
+            QuickRow::HubPairAgain,
+            QuickRow::HubDisconnect
+        ]
+    );
+    // Syncthing is off, so pairing chose Direct.
+    assert_eq!(text(&a, QuickRow::HubMethod), "Direct");
+    select(&mut a, QuickRow::HubMethod);
+    press(&mut a, Btn::Right);
+    wait(&mut a, "through Syncthing", |s| !s.hub.direct);
+
+    select(&mut a, QuickRow::HubDisconnect);
+    press(&mut a, Btn::A);
+    assert_eq!(a.quick_menu(), Some(QuickRow::HubPower));
+    wait(&mut a, "disconnected", |s| !s.hub.paired);
+    let saved = std::fs::read_to_string(d.path().join("Config/net.txt")).unwrap();
+    assert!(!saved.contains("sim-token"), "{saved}");
+}
+
 #[test]
 fn a_model_without_wifi_hides_syncthing_and_tailscale() {
     let _g = serial();
@@ -165,7 +278,8 @@ fn a_model_without_wifi_hides_syncthing_and_tailscale() {
     assert!(!a.hidden_rows().contains(&QuickRow::Syncthing));
     a.set_no_wifi();
     let hidden = a.hidden_rows();
-    assert!(hidden.contains(&QuickRow::Syncthing) && hidden.contains(&QuickRow::Tailscale));
+    assert!(hidden.contains(&QuickRow::Syncthing) && hidden.contains(&QuickRow::Tailscale)
+            && hidden.contains(&QuickRow::SaveHub));
     assert!(!hidden.contains(&QuickRow::Achievements));
 }
 

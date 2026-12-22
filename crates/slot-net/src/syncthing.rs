@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::http;
-use crate::json::quote;
+use crate::json::{quote, Json};
 
 pub const GUI_PORT: u16 = 8384;
 pub const GUI_USER: &str = "slot";
@@ -39,6 +39,28 @@ pub struct SyncPoll {
     /// Any of slot's folders scanning or pulling.
     pub busy: bool,
     pub error: Option<String>,
+    /// The IDs of the connected devices.
+    pub connected: Vec<String>,
+}
+
+/// SaveHub's side of a Syncthing connection, from its plan for this device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubPeer {
+    pub id: String,
+    pub name: String,
+    /// Where SaveHub answers; its Syncthing is most likely there too.
+    pub host: String,
+    pub folders: Vec<HubFolder>,
+    /// Folders SaveHub has replaced with its own. The files stay.
+    pub leave: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubFolder {
+    pub id: String,
+    pub label: String,
+    /// `Saves` or `States`.
+    pub dir: &'static str,
 }
 
 pub trait SyncEngine: Send {
@@ -54,6 +76,11 @@ pub trait SyncEngine: Send {
     fn set_paused(&mut self, paused: bool) -> Result<(), String>;
     fn scan(&mut self);
     fn poll(&mut self) -> Option<SyncPoll>;
+    /// Local network addresses of the other devices, where SaveHub might be answering.
+    fn peers(&mut self) -> Vec<String>;
+    /// Shares Saves and States with SaveHub under the folder IDs it expects. True if anything
+    /// had to change.
+    fn link_hub(&mut self, hub: &HubPeer, paused: bool) -> Result<bool, String>;
     fn stop(&mut self);
 }
 
@@ -110,6 +137,8 @@ pub struct Syncthing {
     addr: SocketAddr,
     device_id: Option<String>,
     folders_ready: bool,
+    /// Every folder kept in Saves or States: slot's own, and any SaveHub asked for.
+    ids: Vec<String>,
 }
 
 impl Syncthing {
@@ -122,7 +151,45 @@ impl Syncthing {
             addr: SocketAddr::from(([127, 0, 0, 1], GUI_PORT)),
             device_id: None,
             folders_ready: false,
+            ids: FOLDERS.iter().map(|(id, ..)| id.to_string()).collect(),
         }
+    }
+
+    fn list(&self, what: &str) -> Result<Vec<Json>, String> {
+        self.rest("GET", &format!("/rest/config/{what}"), None)
+            .and_then(|r| r.json())
+            .and_then(|j| j.as_array().map(<[Json]>::to_vec))
+            .ok_or_else(|| format!("Syncthing did not list its {what}"))
+    }
+
+    /// Sends a config change, naming `what` if it is refused.
+    fn change(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        what: &str,
+    ) -> Result<(), String> {
+        match self.rest(method, path, body) {
+            Some(r) if r.ok() => Ok(()),
+            Some(r) => Err(format!("{what}: {} {}", r.status, r.body.trim())),
+            None => Err(format!("{what}: no answer")),
+        }
+    }
+
+    /// Whether a folder from Syncthing's config is the card's `dir`.
+    fn is_dir(&self, folder: &Json, dir: &str) -> bool {
+        let clean = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_string();
+        folder.get("path").as_str().map(clean)
+            == Some(clean(&self.paths.card.join(dir).to_string_lossy()))
+    }
+
+    fn note_ids(&mut self, folders: &[Json]) {
+        self.ids = folders
+            .iter()
+            .filter(|f| FOLDERS.iter().any(|(_, _, dir)| self.is_dir(f, dir)))
+            .filter_map(|f| f.get("id").as_str().map(str::to_string))
+            .collect();
     }
 
     fn rest(&self, method: &str, path: &str, body: Option<&str>) -> Option<http::Response> {
@@ -318,14 +385,7 @@ impl SyncEngine for Syncthing {
         if self.folders_ready {
             return Ok(());
         }
-        let have = self
-            .rest("GET", "/rest/config/folders", None)
-            .and_then(|r| r.json())
-            .ok_or("Syncthing did not list its folders")?;
-        let ids: Vec<&str> = have
-            .as_array()
-            .map(|a| a.iter().filter_map(|f| f.get("id").as_str()).collect())
-            .unwrap_or_default();
+        let have = self.list("folders")?;
         for (id, label, dir) in FOLDERS {
             let path = self.paths.card.join(dir);
             let _ = std::fs::create_dir_all(&path);
@@ -334,54 +394,62 @@ impl SyncEngine for Syncthing {
             if current.is_none() || current.as_deref() == Some(OLD_STIGNORE) {
                 let _ = std::fs::write(&ignore, STIGNORE);
             }
-            if ids.contains(&id) {
+            // A folder SaveHub asked for may already look after this directory.
+            if have
+                .iter()
+                .any(|f| f.get("id").as_str() == Some(id) || self.is_dir(f, dir))
+            {
                 continue;
             }
             let body = folder_json(id, label, &path, id == "slot-saves", false);
-            match self.rest("POST", "/rest/config/folders", Some(&body)) {
-                Some(r) if r.ok() => {}
-                Some(r) => return Err(format!("adding {label}: {} {}", r.status, r.body.trim())),
-                None => return Err(format!("adding {label}: no answer")),
-            }
+            self.change(
+                "POST",
+                "/rest/config/folders",
+                Some(&body),
+                &format!("adding {label}"),
+            )?;
         }
+        let now = self.list("folders")?;
+        self.note_ids(&now);
         self.folders_ready = true;
         Ok(())
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<(), String> {
         let body = format!("{{\"paused\":{paused}}}");
-        for (id, ..) in FOLDERS {
-            match self.rest("PATCH", &format!("/rest/config/folders/{id}"), Some(&body)) {
-                Some(r) if r.ok() => {}
-                Some(r) => return Err(format!("{id}: {} {}", r.status, r.body.trim())),
-                None => return Err(format!("{id}: no answer")),
-            }
+        for id in &self.ids {
+            let path = format!("/rest/config/folders/{}", http::escape(id));
+            self.change("PATCH", &path, Some(&body), id)?;
         }
         Ok(())
     }
 
     fn scan(&mut self) {
-        for (id, ..) in FOLDERS {
+        for id in &self.ids {
+            let id = http::escape(id);
             let _ = self.rest("POST", &format!("/rest/db/scan?folder={id}"), None);
         }
     }
 
     fn poll(&mut self) -> Option<SyncPoll> {
         let conns = self.rest("GET", "/rest/system/connections", None)?.json()?;
-        let devices = conns
+        let connected: Vec<String> = conns
             .get("connections")
             .as_object()
             .map(|m| {
-                m.values()
-                    .filter(|c| c.get("connected").as_bool() == Some(true))
-                    .count()
+                m.iter()
+                    .filter(|(_, c)| c.get("connected").as_bool() == Some(true))
+                    .map(|(id, _)| id.clone())
+                    .collect()
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
         let mut poll = SyncPoll {
-            devices,
+            devices: connected.len(),
+            connected,
             ..SyncPoll::default()
         };
-        for (id, ..) in FOLDERS {
+        for id in &self.ids {
+            let id = http::escape(id);
             let Some(s) = self
                 .rest("GET", &format!("/rest/db/status?folder={id}"), None)
                 .and_then(|r| r.json())
@@ -401,6 +469,121 @@ impl SyncEngine for Syncthing {
         Some(poll)
     }
 
+    fn peers(&mut self) -> Vec<String> {
+        let ask = |path: &str| self.rest("GET", path, None).and_then(|r| r.json());
+        let mut found: Vec<String> = Vec::new();
+        // The addresses in use come first, then the others the same devices announce.
+        let conns = ask("/rest/system/connections").unwrap_or(Json::Null);
+        let live: Vec<(&String, &Json)> = conns
+            .get("connections")
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, c)| c.get("connected").as_bool() == Some(true))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (_, c) in &live {
+            let relayed = c.get("type").as_str().is_some_and(|t| t.contains("relay"));
+            if !relayed {
+                found.extend(c.get("address").as_str().and_then(local_host));
+            }
+        }
+        if let Some(seen) = ask("/rest/system/discovery") {
+            for (id, _) in &live {
+                for a in seen.get(id).get("addresses").as_array().unwrap_or(&[]) {
+                    found.extend(a.as_str().and_then(local_host));
+                }
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        for h in found {
+            if !out.contains(&h) {
+                out.push(h);
+            }
+        }
+        out.truncate(8);
+        out
+    }
+
+    fn link_hub(&mut self, hub: &HubPeer, paused: bool) -> Result<bool, String> {
+        let me = self.device_id().ok_or("Syncthing did not give its ID")?;
+        let mut changed = false;
+        let known = self.list("devices")?;
+        if !known
+            .iter()
+            .any(|d| d.get("deviceID").as_str() == Some(&hub.id))
+        {
+            let body = format!(
+                r#"{{"deviceID":{},"name":{},"addresses":["dynamic",{}]}}"#,
+                quote(&hub.id),
+                quote(&hub.name),
+                quote(&format!("tcp://{}:22000", hub.host)),
+            );
+            self.change(
+                "POST",
+                "/rest/config/devices",
+                Some(&body),
+                "adding SaveHub",
+            )?;
+            changed = true;
+        }
+        let drop = |id: &str| {
+            let path = format!("/rest/config/folders/{}", http::escape(id));
+            self.change("DELETE", &path, None, id)
+        };
+        let have = self.list("folders")?;
+        let id_of = |f: &Json| f.get("id").as_str().unwrap_or("").to_string();
+        for id in &hub.leave {
+            if have.iter().any(|f| &id_of(f) == id) {
+                drop(id)?;
+                changed = true;
+            }
+        }
+        for want in &hub.folders {
+            if let Some(f) = have.iter().find(|f| id_of(f) == want.id) {
+                let mut devices = f.get("devices").as_array().unwrap_or(&[]).to_vec();
+                if !devices
+                    .iter()
+                    .any(|d| d.get("deviceID").as_str() == Some(&hub.id))
+                {
+                    devices.push(device_json(&hub.id));
+                    let body = format!("{{\"devices\":{}}}", Json::Arr(devices));
+                    let path = format!("/rest/config/folders/{}", http::escape(&want.id));
+                    self.change("PATCH", &path, Some(&body), &want.label)?;
+                    changed = true;
+                }
+                continue;
+            }
+            // slot's own folder makes way for SaveHub's, unless other devices use it.
+            for f in &have {
+                let mine = FOLDERS.iter().any(|(id, ..)| *id == id_of(f));
+                let shared = f.get("devices").as_array().is_some_and(|d| {
+                    d.iter().any(|d| {
+                        let id = d.get("deviceID").as_str();
+                        id != Some(&me) && id != Some(&hub.id)
+                    })
+                });
+                if mine && !shared && self.is_dir(f, want.dir) && !hub.leave.contains(&id_of(f)) {
+                    drop(&id_of(f))?;
+                }
+            }
+            let path = self.paths.card.join(want.dir);
+            let plain = folder_json(&want.id, &want.label, &path, want.dir == "Saves", paused);
+            let body = format!(
+                "{},\"devices\":[{}]}}",
+                plain.trim_end_matches('}').to_string()
+                    + if want.dir == "Saves" { "}}" } else { "" },
+                device_json(&hub.id)
+            );
+            self.change("POST", "/rest/config/folders", Some(&body), &want.label)?;
+            changed = true;
+        }
+        let now = self.list("folders")?;
+        self.note_ids(&now);
+        Ok(changed)
+    }
+
     fn stop(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
@@ -418,6 +601,21 @@ impl Drop for Syncthing {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn device_json(id: &str) -> Json {
+    Json::Obj([("deviceID".to_string(), Json::Str(id.to_string()))].into())
+}
+
+/// The IPv4 host in a Syncthing address such as `tcp://192.168.1.10:22000`, if it is on the
+/// local network or a tailnet.
+fn local_host(address: &str) -> Option<String> {
+    let rest = address.split_once("://").map_or(address, |(_, r)| r);
+    let host = rest.rsplit_once(':').map_or(rest, |(h, _)| h);
+    let ip: std::net::Ipv4Addr = host.parse().ok()?;
+    let [a, b, ..] = ip.octets();
+    let tailnet = a == 100 && (64..128).contains(&b);
+    (ip.is_private() || tailnet).then(|| ip.to_string())
 }
 
 /// Stands in for Syncthing on the host build.
@@ -486,7 +684,16 @@ impl SyncEngine for SimSync {
             devices: 1,
             busy: false,
             error: None,
+            connected: vec![crate::savehub::SIM_HUB_ID.into()],
         })
+    }
+
+    fn peers(&mut self) -> Vec<String> {
+        vec!["192.168.1.10".into()]
+    }
+
+    fn link_hub(&mut self, _hub: &HubPeer, _paused: bool) -> Result<bool, String> {
+        Ok(false)
     }
 
     fn stop(&mut self) {
@@ -524,12 +731,29 @@ mod tests {
     }
 
     #[test]
+    fn only_local_addresses_are_worth_asking() {
+        for (address, host) in [
+            ("192.168.1.10:22000", Some("192.168.1.10")),
+            ("quic://10.0.0.2:22000", Some("10.0.0.2")),
+            ("tcp://100.101.102.103:22000", Some("100.101.102.103")),
+            ("tcp://203.0.113.9:22000", None),
+            ("[fe80::1%wlan0]:22000", None),
+            ("dynamic", None),
+        ] {
+            assert_eq!(local_host(address).as_deref(), host, "{address}");
+        }
+    }
+
+    #[test]
     fn the_card_keeps_keys_and_the_binary() {
         let p = Paths::on_card(Path::new("/mnt/sdcard"), Path::new("/run/slotnet"));
         assert_eq!(p.binary, Path::new("/mnt/sdcard/System/bin/syncthing"));
         assert_eq!(p.config, Path::new("/mnt/sdcard/Config/syncthing"));
         assert_eq!(p.log, Path::new("/mnt/sdcard/Logs/syncthing.log"));
     }
+
+    /// A well-formed ID, as the real Syncthing checks its check digits.
+    const SIM_REAL_ID: &str = "P56IOI7-MZJNU2Y-IQGDREY-DM2MGTI-MGL3BXN-PQ6W5BM-TBBZ4TJ-XZWICQ2";
 
     /// Runs the real thing when `SLOT_TEST_SYNCTHING` names a syncthing binary for this host.
     #[test]
@@ -564,11 +788,40 @@ mod tests {
         st.scan();
         let poll = st.poll().unwrap();
         assert_eq!(poll.devices, 0);
+        assert!(st.peers().is_empty());
+        // SaveHub's folders take over from slot's own, which nothing else shares.
+        let folder = |id: &str, dir| HubFolder {
+            id: id.into(),
+            label: id.into(),
+            dir,
+        };
+        let hub = HubPeer {
+            id: SIM_REAL_ID.into(),
+            name: "SaveHub".into(),
+            host: "192.168.1.10".into(),
+            folders: vec![
+                folder("hub-saves", "Saves"),
+                folder("slot-states", "States"),
+            ],
+            leave: vec![],
+        };
+        assert!(st.link_hub(&hub, false).unwrap());
+        assert_eq!(st.ids.len(), 2);
+        assert!(st.ids.contains(&"hub-saves".into()) && st.ids.contains(&"slot-states".into()));
+        assert!(!st.link_hub(&hub, false).unwrap(), "once is enough");
+        for f in st.list("folders").unwrap() {
+            assert!(f.to_string().contains(SIM_REAL_ID), "{f}");
+        }
+        st.folders_ready = false;
+        st.ensure_folders().unwrap();
+        assert_eq!(st.ids.len(), 2, "slot-saves does not come back");
+        st.set_paused(true).unwrap();
         st.stop();
         assert!(!st.alive());
         let config =
             std::fs::read_to_string(card.path().join("Config/syncthing/config.xml")).unwrap();
-        assert!(config.contains("slot-saves"));
+        assert!(config.contains("hub-saves"));
+        assert!(!config.contains("slot-saves"));
         assert!(config.contains("<user>slot</user>"));
     }
 }

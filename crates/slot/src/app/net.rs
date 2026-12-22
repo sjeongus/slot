@@ -1,4 +1,4 @@
-//! slot's own network features inside the App: the Syncthing, Tailscale and Achievements
+//! slot's own network features inside the App: the Syncthing, SaveHub, Tailscale and Achievements
 //! pages under General > Wi-Fi, the info screens for a device ID or a login, keeping the network
 //! thread in step with slot's Wi-Fi and with play, and the achievement notices over the game.
 //!
@@ -9,9 +9,10 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use slot_input::{Action, Btn};
+use slot_net::savehub::{parse_address, CODE_LEN};
 use slot_net::{Net, NetStatus, SyncState, TailState, WifiState};
 use slot_ui::{
-    ach_text, id_lines, info_width, sync_text, tail_text, AchView, Draw, InfoLine, InfoScreen,
+    ach_text, hub_text, id_lines, info_width, sync_text, tail_text, AchView, Draw, InfoLine, InfoScreen,
     PageFaces, QuickRow, QuickValue,
 };
 
@@ -189,6 +190,7 @@ fn quiet_status() -> NetStatus {
         online: false,
         tailscale_on: false,
         tail: TailState::Off,
+        hub: slot_net::HubView::default(),
         generation: 0,
     }
 }
@@ -240,6 +242,9 @@ impl App {
                 QuickValue::flag(status.is_some_and(|s| s.syncthing_on))
             }
             QuickRow::SyncInGame => QuickValue::flag(status.is_some_and(|s| s.sync_in_game)),
+            QuickRow::HubPower | QuickRow::SaveHub => {
+                QuickValue::flag(status.is_some_and(|s| s.hub.on))
+            }
             QuickRow::TailPower | QuickRow::Tailscale => {
                 QuickValue::flag(status.is_some_and(|s| s.tailscale_on))
             }
@@ -259,6 +264,18 @@ impl App {
         let mut texts = Vec::new();
         if page == QuickRow::SYNCTHING {
             texts.push((QuickRow::SyncStatus, sync_text(&status)));
+        }
+        if page == QuickRow::SAVEHUB {
+            let hub = &status.hub;
+            texts.push((QuickRow::HubStatus, hub_text(&status)));
+            let address = match &hub.address {
+                Some(a) => a.clone(),
+                None if hub.looking => "Looking".into(),
+                None => "Not set".into(),
+            };
+            texts.push((QuickRow::HubAddress, address));
+            let method = if hub.direct { "Direct" } else { "Syncthing" };
+            texts.push((QuickRow::HubMethod, method.into()));
         }
         if page == QuickRow::TAILSCALE {
             texts.push((QuickRow::TailStatus, tail_text(&status)));
@@ -292,9 +309,20 @@ impl App {
     pub(super) fn net_hidden(&self) -> Vec<QuickRow> {
         let mut hidden = Vec::new();
         if self.net.no_wifi || self.net.net.is_none() || self.wifi_is_off() {
-            hidden.extend([QuickRow::Syncthing, QuickRow::Tailscale]);
+            hidden.extend([QuickRow::Syncthing, QuickRow::SaveHub, QuickRow::Tailscale]);
         }
         let status = self.net_status();
+        if !status.hub.on || status.hub.paired {
+            hidden.extend([QuickRow::HubPair, QuickRow::HubAddress]);
+        }
+        if !status.hub.on || !status.hub.paired {
+            hidden.extend([
+                QuickRow::HubSync,
+                QuickRow::HubMethod,
+                QuickRow::HubPairAgain,
+                QuickRow::HubDisconnect,
+            ]);
+        }
         if !matches!(status.tail, TailState::Running { .. }) {
             hidden.extend([
                 QuickRow::TailAddress,
@@ -331,7 +359,10 @@ impl App {
     /// A on one of slot's own rows.
     pub(super) fn net_open(&mut self, row: QuickRow) {
         match row {
-            QuickRow::Syncthing | QuickRow::Tailscale | QuickRow::Achievements => {
+            QuickRow::Syncthing
+            | QuickRow::SaveHub
+            | QuickRow::Tailscale
+            | QuickRow::Achievements => {
                 if let Some(child) = row.child() {
                     let shown = child.shown(&self.hidden_rows());
                     if let Some(first) = shown.first() {
@@ -359,6 +390,31 @@ impl App {
                     &user,
                 );
             }
+            QuickRow::HubPair if self.net_status().hub.address.is_some() => self.open_hub_code(),
+            // Pairing again starts from the address, as SaveHub may have moved.
+            QuickRow::HubPair | QuickRow::HubAddress | QuickRow::HubPairAgain => {
+                let address = self.net_status().hub.address.unwrap_or_default();
+                self.open_keyboard(
+                    "SaveHub Address",
+                    Some("Such as 192.168.1.10"),
+                    KeyboardFor::HubAddress,
+                    slot_ui::Layout::Host,
+                    &address,
+                );
+            }
+            QuickRow::HubSync => {
+                if let Some(net) = &self.net.net {
+                    net.savehub_sync();
+                }
+            }
+            QuickRow::HubDisconnect => {
+                if let Some(net) = &self.net.net {
+                    net.savehub_disconnect();
+                }
+                self.phase = Phase::QuickMenu {
+                    row: QuickRow::HubPower,
+                };
+            }
             QuickRow::AchSaved => slot_ach::send_now(),
             QuickRow::AchLogOut => {
                 slot_ach::logout();
@@ -375,7 +431,11 @@ impl App {
         let status = self.net_status();
         match row {
             QuickRow::AchPower => return slot_ach::set_enabled(!self.net.ach.enabled),
-            QuickRow::SyncPower | QuickRow::SyncInGame | QuickRow::TailPower => {}
+            QuickRow::SyncPower
+            | QuickRow::SyncInGame
+            | QuickRow::HubPower
+            | QuickRow::HubMethod
+            | QuickRow::TailPower => {}
             _ => return,
         }
         let Some(net) = &self.net.net else {
@@ -384,6 +444,8 @@ impl App {
         match row {
             QuickRow::SyncPower => net.set_syncthing(!status.syncthing_on),
             QuickRow::SyncInGame => net.set_sync_in_game(!status.sync_in_game),
+            QuickRow::HubPower => net.set_savehub(!status.hub.on),
+            QuickRow::HubMethod => net.set_savehub_direct(!status.hub.direct),
             QuickRow::TailPower => net.set_tailscale(!status.tailscale_on),
             _ => {}
         }
@@ -410,6 +472,65 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn open_hub_code(&mut self) {
+        self.open_keyboard(
+            "Pairing Code",
+            Some("From this device's page in SaveHub"),
+            KeyboardFor::HubCode,
+            slot_ui::Layout::Numeric,
+            "",
+        );
+    }
+
+    /// SaveHub's address, then the code it shows. What cannot be right is refused on the
+    /// keyboard, with the text kept.
+    pub(super) fn hub_keyboard_done(&mut self, task: KeyboardFor, text: String) {
+        let text = text.trim();
+        let wrong = match task {
+            KeyboardFor::HubAddress if parse_address(text).is_none() => {
+                Some(match text.to_ascii_lowercase().starts_with("https") {
+                    true => "Only http addresses work",
+                    false => "Type an address like 192.168.1.10",
+                })
+            }
+            KeyboardFor::HubCode
+                if text.len() != CODE_LEN || !text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Some("Codes are 6 digits")
+            }
+            _ => None,
+        };
+        if let Some(why) = wrong {
+            if let Some((kb, _)) = self.keyboard.as_mut() {
+                kb.refuse(why);
+            }
+            return;
+        }
+        if task == KeyboardFor::HubAddress {
+            if let Some(net) = &self.net.net {
+                net.set_savehub_address(text);
+            }
+            return self.open_hub_code();
+        }
+        self.keyboard = None;
+        if let Some(net) = &self.net.net {
+            net.savehub_pair(text);
+        }
+        // On Status, where the result shows.
+        self.phase = Phase::QuickMenu {
+            row: QuickRow::HubStatus,
+        };
+    }
+
+    /// Called as a cart goes in, before its save is read: a frame later could be too late to
+    /// keep a download from replacing it.
+    pub(super) fn hold_downloads(&mut self) {
+        if let Some(net) = &self.net.net {
+            net.playing(true);
+            self.net.told_playing = Some(true);
         }
     }
 
@@ -548,7 +669,8 @@ impl App {
         // Someone is looking at a page: poll the services more often.
         let watching = matches!(self.phase, Phase::NetInfo(_))
             || self.quick_menu().is_some_and(|r| {
-                r.page() == QuickRow::SYNCTHING || r.page() == QuickRow::TAILSCALE
+                [&QuickRow::SYNCTHING[..], &QuickRow::SAVEHUB, &QuickRow::TAILSCALE]
+                    .contains(&r.page())
             });
         if self.net.told_watching != watching {
             net.watching(watching);

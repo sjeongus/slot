@@ -1,5 +1,5 @@
 //! Renders this fork's own screens the way the device draws them, and dumps them as PNGs
-//! when SCRATCH_PNG_DIR is set: Wi-Fi with its new rows, Syncthing, Tailscale and Achievements, their
+//! when SCRATCH_PNG_DIR is set: Wi-Fi with its new rows, Syncthing, SaveHub, Tailscale and Achievements, their
 //! info screens, the keyboard and Save Format. One test, because achievements are one per
 //! process. Skipped where there is no GL to draw with.
 
@@ -94,6 +94,8 @@ fn the_forks_screens_render() {
     let mut config = slot_net::NetConfig::default();
     config.syncthing = true;
     config.tailscale = true;
+    config.savehub = true;
+    config.savehub_address = "192.168.1.10:8080".into();
     config.save(d.path()).unwrap();
     slot_ach::Settings {
         enabled: true,
@@ -133,6 +135,22 @@ fn the_forks_screens_render() {
     let info = shot(&mut f, &mut c, "syncthing-device");
     assert!(lit(&info) > 20_000, "the QR code is drawn");
     press(&mut f, Btn::B);
+    press(&mut f, Btn::B);
+
+    select(&mut f, QuickRow::SaveHub);
+    press(&mut f, Btn::A);
+    settle(&mut f);
+    select(&mut f, QuickRow::HubPair);
+    shot(&mut f, &mut c, "savehub-unpaired");
+    press(&mut f, Btn::A);
+    shot(&mut f, &mut c, "savehub-code");
+    press(&mut f, Btn::Y);
+    f.app().net().unwrap().savehub_pair("123456");
+    wait(&mut f, "SaveHub", |s| {
+        s.hub.paired && matches!(s.hub.state, slot_net::HubState::Synced { .. })
+    });
+    select(&mut f, QuickRow::HubMethod);
+    shot(&mut f, &mut c, "savehub");
     press(&mut f, Btn::B);
 
     select(&mut f, QuickRow::Tailscale);

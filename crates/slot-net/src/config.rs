@@ -44,6 +44,15 @@ pub struct NetConfig {
     pub retroarch_saves: bool,
     /// Run Tailscale, so the device is on the tailnet whenever it is online.
     pub tailscale: bool,
+    /// Sync saves with SaveHub.
+    pub savehub: bool,
+    /// SaveHub's `host:port`; empty until found or typed.
+    pub savehub_address: String,
+    /// What pairing gave this device. Empty means not paired.
+    pub savehub_token: String,
+    pub savehub_device: String,
+    /// Send saves straight to SaveHub rather than through Syncthing.
+    pub savehub_direct: bool,
     /// Most recently joined first; the supplicant prefers them in this order.
     pub networks: Vec<Network>,
     /// Chosen once, so the web UI password and the API key survive restarts.
@@ -63,6 +72,11 @@ impl Default for NetConfig {
             timezone: String::new(),
             retroarch_saves: true,
             tailscale: false,
+            savehub: false,
+            savehub_address: String::new(),
+            savehub_token: String::new(),
+            savehub_device: String::new(),
+            savehub_direct: false,
             networks: Vec::new(),
             syncthing_api_key: String::new(),
             syncthing_password: String::new(),
@@ -162,6 +176,15 @@ impl NetConfig {
                     _ => {}
                 },
                 "tailscale" => c.tailscale = flag(v).unwrap_or(c.tailscale),
+                "savehub" => c.savehub = flag(v).unwrap_or(c.savehub),
+                "savehub_address" => c.savehub_address = v.trim().to_string(),
+                "savehub_token" => c.savehub_token = v.trim().to_string(),
+                "savehub_device" => c.savehub_device = v.trim().to_string(),
+                "savehub_method" => match v.trim().to_ascii_lowercase().as_str() {
+                    "direct" => c.savehub_direct = true,
+                    "syncthing" => c.savehub_direct = false,
+                    _ => {}
+                },
                 "syncthing_api_key" => c.syncthing_api_key = v.trim().to_string(),
                 "syncthing_password" => c.syncthing_password = v.trim().to_string(),
                 _ => c.extra.push((k.trim().to_string(), v.to_string())),
@@ -195,6 +218,26 @@ impl NetConfig {
             }
         );
         s += &format!("tailscale={}\n", on_off(self.tailscale));
+        s += &format!("savehub={}\n", on_off(self.savehub));
+        for (k, v) in [
+            ("savehub_address", &self.savehub_address),
+            ("savehub_token", &self.savehub_token),
+            ("savehub_device", &self.savehub_device),
+        ] {
+            if !v.is_empty() {
+                s += &format!("{k}={v}\n");
+            }
+        }
+        if !self.savehub_token.is_empty() {
+            s += &format!(
+                "savehub_method={}\n",
+                if self.savehub_direct {
+                    "direct"
+                } else {
+                    "syncthing"
+                }
+            );
+        }
         if !self.syncthing_api_key.is_empty() {
             s += &format!("syncthing_api_key={}\n", self.syncthing_api_key);
         }
@@ -323,6 +366,18 @@ mod tests {
         assert_eq!(c.timezone, "America/Los_Angeles");
         assert_eq!(NetConfig::parse(&c.render()), c);
         assert_eq!(NetConfig::parse("timezone=../../etc/passwd\n").timezone, "");
+    }
+
+    #[test]
+    fn the_savehub_pairing_round_trips() {
+        let c = NetConfig::parse(
+            "savehub=on\nsavehub_address=192.168.1.10:8080\nsavehub_token=abc\n\
+             savehub_device=rg35xxh\nsavehub_method=direct\n",
+        );
+        assert!(c.savehub && c.savehub_direct);
+        assert_eq!(c.savehub_address, "192.168.1.10:8080");
+        assert_eq!(NetConfig::parse(&c.render()), c);
+        assert!(!NetConfig::default().savehub);
     }
 
     #[test]

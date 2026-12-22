@@ -607,6 +607,7 @@ fn network_sits_between_controls_and_about() {
             QuickRow::Networks,
             QuickRow::Achievements,
             QuickRow::Syncthing,
+            QuickRow::SaveHub,
             QuickRow::Tailscale
         ]
     );
@@ -637,7 +638,14 @@ fn tools_holds_the_network_tools() {
     );
     assert_eq!(
         QuickRow::WIFI.map(QuickRow::label),
-        ["Wi-Fi", "Network", "Achievements", "Syncthing", "Tailscale"]
+        [
+            "Wi-Fi",
+            "Network",
+            "Achievements",
+            "Syncthing",
+            "SaveHub",
+            "Tailscale"
+        ]
     );
     assert_eq!(QuickRow::Wifi.label(), "Wi-Fi");
     assert!(!QuickRow::GENERAL.contains(&QuickRow::FetchArt));

@@ -1,4 +1,4 @@
-//! Syncthing and Tailscale for slot.
+//! Syncthing, SaveHub and Tailscale for slot.
 //!
 //! [`Net`] runs a background thread that owns Syncthing and Tailscale. slot's own Wi-Fi owns
 //! the radio and reports it through [`set_link`]; the thread starts the services while it is
@@ -9,7 +9,9 @@
 pub mod config;
 pub mod http;
 pub mod json;
+pub mod savehub;
 pub mod service;
+pub mod sha256;
 pub mod syncthing;
 pub mod tailscale;
 pub mod time;
@@ -23,8 +25,8 @@ use std::path::{Path, PathBuf};
 
 pub use config::{NetConfig, Network};
 pub use service::{
-    hold_for_link, online, release_after_link, Backends, Net, NetStatus, SyncState, TailState,
-    WifiState,
+    hold_for_link, online, release_after_link, Backends, HubState, HubView, Net, NetStatus,
+    SyncState, TailState, WifiState,
 };
 pub use wifi::set_link;
 pub use wpa::{valid_passphrase, ScanResult};
@@ -76,6 +78,7 @@ pub fn start(root: &Path, country: Option<String>) -> Net {
                 // slot's own Date & Time owns the clock and the zone.
                 clock: Box::new(time::SimClock::default()),
                 tail: Box::new(tail),
+                hub: std::sync::Arc::new(savehub::HttpHub::new()),
                 probe: Box::new(service::tcp_probe),
                 hostname: hostname(),
             },
@@ -118,6 +121,7 @@ pub fn sim_backends() -> Backends {
         sync: Box::new(syncthing::SimSync::new()),
         clock: Box::new(time::SimClock::default()),
         tail: Box::new(tailscale::SimTail::new()),
+        hub: std::sync::Arc::new(savehub::SimHub),
         probe: Box::new(|| true),
         hostname: "slot".into(),
     }
@@ -125,15 +129,7 @@ pub fn sim_backends() -> Backends {
 
 /// "slot-rg35xxh": the model BaseOS names, as Tailscale shows this device.
 pub fn hostname() -> String {
-    let model = std::env::var("BASEOS_MODEL").ok().or_else(|| {
-        std::fs::read_to_string("/etc/baseos-release")
-            .ok()?
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("BASEOS_MODEL=").map(str::to_string))
-    });
-    let model = model.unwrap_or_default().replace('"', "");
-    let model: String = model
-        .trim()
+    let model: String = model()
         .to_ascii_lowercase()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -142,4 +138,19 @@ pub fn hostname() -> String {
         true => "slot".into(),
         false => format!("slot-{model}"),
     }
+}
+
+/// The model as BaseOS names it, or empty if it does not.
+pub fn model() -> String {
+    let model = std::env::var("BASEOS_MODEL").ok().or_else(|| {
+        std::fs::read_to_string("/etc/baseos-release")
+            .ok()?
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("BASEOS_MODEL=").map(str::to_string))
+    });
+    model
+        .unwrap_or_default()
+        .replace('"', "")
+        .trim()
+        .to_string()
 }

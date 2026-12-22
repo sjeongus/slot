@@ -1,4 +1,5 @@
-//! Just enough HTTP/1.1 to talk to Syncthing's REST API on localhost.
+//! Just enough HTTP/1.1 to talk to Syncthing's REST API on localhost and to SaveHub on the
+//! local network.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -80,24 +81,110 @@ fn send(
     parse(&raw).ok_or_else(|| std::io::Error::other("malformed HTTP response"))
 }
 
+/// `s` percent-encoded for a query value or a path segment.
+pub fn escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// An answer kept as bytes, with its headers, for SaveHub's file transfers.
+#[derive(Debug)]
+pub struct Raw {
+    pub status: u16,
+    /// Names in lower case.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl Raw {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn json(&self) -> Option<crate::json::Json> {
+        crate::json::Json::parse(std::str::from_utf8(&self.body).ok()?)
+    }
+}
+
+/// One request to `host:port` with headers and a body of its own. `limit` bounds connecting,
+/// and each read and write.
+pub fn exchange(
+    (host, port): (&str, u16),
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    limit: Duration,
+) -> std::io::Result<Raw> {
+    use std::net::ToSocketAddrs;
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .min_by_key(|a| !a.is_ipv4())
+        .ok_or_else(|| std::io::Error::other("no address"))?;
+    let mut s = TcpStream::connect_timeout(&addr, limit.min(Duration::from_secs(4)))?;
+    s.set_read_timeout(Some(limit))?;
+    s.set_write_timeout(Some(limit))?;
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: slot\r\n\
+         Connection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        head += &format!("{k}: {v}\r\n");
+    }
+    head += "\r\n";
+    s.write_all(head.as_bytes())?;
+    s.write_all(body)?;
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw)?;
+    parse_raw(&raw).ok_or_else(|| std::io::Error::other("malformed HTTP response"))
+}
+
 pub fn parse(raw: &[u8]) -> Option<Response> {
+    let r = parse_raw(raw)?;
+    Some(Response {
+        status: r.status,
+        body: String::from_utf8_lossy(&r.body).into_owned(),
+    })
+}
+
+/// None for anything malformed, including a body that stops short of its stated length.
+pub fn parse_raw(raw: &[u8]) -> Option<Raw> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = std::str::from_utf8(&raw[..split]).ok()?;
     let mut lines = head.split("\r\n");
     let status = lines.next()?.split_whitespace().nth(1)?.parse().ok()?;
-    let chunked = lines.any(|l| {
-        let l = l.to_ascii_lowercase();
-        l.starts_with("transfer-encoding:") && l.contains("chunked")
-    });
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let of = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v);
     let rest = &raw[split + 4..];
-    let body = if chunked {
-        dechunk(rest)?
-    } else {
-        rest.to_vec()
+    let chunked =
+        of("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let body = match (chunked, of("content-length").and_then(|v| v.parse().ok())) {
+        (true, _) => dechunk(rest)?,
+        // A 304 may state the length of the body it leaves out.
+        (false, Some(n)) if status != 304 => rest.get(..n)?.to_vec(),
+        _ => rest.to_vec(),
     };
-    Some(Response {
+    Some(Raw {
         status,
-        body: String::from_utf8_lossy(&body).into_owned(),
+        headers,
+        body,
     })
 }
 
@@ -125,6 +212,13 @@ mod tests {
         let r = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}").unwrap();
         assert!(r.ok());
         assert_eq!(r.body, "{}");
+    }
+
+    #[test]
+    fn a_body_cut_short_is_refused() {
+        assert!(parse_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nab").is_none());
+        let r = parse_raw(b"HTTP/1.1 304 Not Modified\r\nETag: \"x\"\r\n\r\n").unwrap();
+        assert_eq!((r.status, r.header("etag")), (304, Some("\"x\"")));
     }
 
     #[test]

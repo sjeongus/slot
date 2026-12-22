@@ -157,10 +157,19 @@ pub enum QuickRow {
     AchLibrary,
     AchSaved,
     AchLogOut,
+    SaveHub,
+    HubPower,
+    HubStatus,
+    HubPair,
+    HubAddress,
+    HubSync,
+    HubMethod,
+    HubPairAgain,
+    HubDisconnect,
 }
 
 impl QuickRow {
-    pub const ALL: [QuickRow; 148] = [
+    pub const ALL: [QuickRow; 157] = [
         QuickRow::FastForward,
         QuickRow::FastForwardSound,
         QuickRow::Screen,
@@ -309,6 +318,15 @@ impl QuickRow {
         QuickRow::AchLibrary,
         QuickRow::AchSaved,
         QuickRow::AchLogOut,
+        QuickRow::SaveHub,
+        QuickRow::HubPower,
+        QuickRow::HubStatus,
+        QuickRow::HubPair,
+        QuickRow::HubAddress,
+        QuickRow::HubSync,
+        QuickRow::HubMethod,
+        QuickRow::HubPairAgain,
+        QuickRow::HubDisconnect,
     ];
 
     pub const MAIN: [QuickRow; 6] = [
@@ -332,11 +350,12 @@ impl QuickRow {
         QuickRow::DateTime,
     ];
 
-    pub const WIFI: [QuickRow; 5] = [
+    pub const WIFI: [QuickRow; 6] = [
         QuickRow::WifiPower,
         QuickRow::Networks,
         QuickRow::Achievements,
         QuickRow::Syncthing,
+        QuickRow::SaveHub,
         QuickRow::Tailscale,
     ];
 
@@ -352,6 +371,17 @@ impl QuickRow {
         QuickRow::SyncStatus,
         QuickRow::SyncInGame,
         QuickRow::SyncDevice,
+    ];
+
+    pub const SAVEHUB: [QuickRow; 8] = [
+        QuickRow::HubPower,
+        QuickRow::HubStatus,
+        QuickRow::HubPair,
+        QuickRow::HubAddress,
+        QuickRow::HubSync,
+        QuickRow::HubMethod,
+        QuickRow::HubPairAgain,
+        QuickRow::HubDisconnect,
     ];
 
     pub const TAILSCALE: [QuickRow; 6] = [
@@ -596,6 +626,7 @@ impl QuickRow {
             QuickRow::WifiPower
             | QuickRow::Networks
             | QuickRow::Syncthing
+            | QuickRow::SaveHub
             | QuickRow::Tailscale
             | QuickRow::Achievements => &QuickRow::WIFI,
             QuickRow::CheckUpdates
@@ -606,6 +637,14 @@ impl QuickRow {
             | QuickRow::SyncStatus
             | QuickRow::SyncInGame
             | QuickRow::SyncDevice => &QuickRow::SYNCTHING,
+            QuickRow::HubPower
+            | QuickRow::HubStatus
+            | QuickRow::HubPair
+            | QuickRow::HubAddress
+            | QuickRow::HubSync
+            | QuickRow::HubMethod
+            | QuickRow::HubPairAgain
+            | QuickRow::HubDisconnect => &QuickRow::SAVEHUB,
             QuickRow::TailPower
             | QuickRow::TailStatus
             | QuickRow::TailAddress
@@ -675,6 +714,7 @@ impl QuickRow {
             QuickRow::Server => Some(QuickRow::Network),
             QuickRow::RommProtocol => Some(QuickRow::Romm),
             QuickRow::SyncPower => Some(QuickRow::Syncthing),
+            QuickRow::HubPower => Some(QuickRow::SaveHub),
             QuickRow::TailPower => Some(QuickRow::Tailscale),
             QuickRow::AchPower => Some(QuickRow::Achievements),
             QuickRow::WifiPower => Some(QuickRow::Wifi),
@@ -719,6 +759,7 @@ impl QuickRow {
             QuickRow::Network => Some(QuickRow::NETWORK[0]),
             QuickRow::Romm => Some(QuickRow::ROMM[0]),
             QuickRow::Syncthing => Some(QuickRow::SYNCTHING[0]),
+            QuickRow::SaveHub => Some(QuickRow::SAVEHUB[0]),
             QuickRow::Tailscale => Some(QuickRow::TAILSCALE[0]),
             QuickRow::Achievements => Some(QuickRow::ACHIEVEMENTS[0]),
             QuickRow::Wifi => Some(QuickRow::WIFI[0]),
@@ -784,6 +825,15 @@ impl QuickRow {
             QuickRow::AchLibrary => "Offline Games",
             QuickRow::AchSaved => "Saved Unlocks",
             QuickRow::AchLogOut => "Log Out",
+            QuickRow::SaveHub => "SaveHub",
+            QuickRow::HubPower => "SaveHub",
+            QuickRow::HubStatus => "Status",
+            QuickRow::HubPair => "Pair",
+            QuickRow::HubAddress => "Address",
+            QuickRow::HubSync => "Sync Now",
+            QuickRow::HubMethod => "Sync Method",
+            QuickRow::HubPairAgain => "Pair Again",
+            QuickRow::HubDisconnect => "Disconnect",
             QuickRow::GbaShader => "Shader",
             QuickRow::GbShader => "Shader",
             QuickRow::GbcShader => "Shader",
@@ -942,6 +992,12 @@ impl QuickRow {
                 | QuickRow::AchAccount
                 | QuickRow::AchSaved
                 | QuickRow::AchLogOut
+                | QuickRow::SaveHub
+                | QuickRow::HubPair
+                | QuickRow::HubAddress
+                | QuickRow::HubSync
+                | QuickRow::HubPairAgain
+                | QuickRow::HubDisconnect
         )
     }
 

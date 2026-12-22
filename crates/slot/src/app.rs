@@ -69,6 +69,15 @@ macro_rules! net_rows {
             | QuickRow::AchLibrary
             | QuickRow::AchSaved
             | QuickRow::AchLogOut
+            | QuickRow::SaveHub
+            | QuickRow::HubPower
+            | QuickRow::HubStatus
+            | QuickRow::HubPair
+            | QuickRow::HubAddress
+            | QuickRow::HubSync
+            | QuickRow::HubMethod
+            | QuickRow::HubPairAgain
+            | QuickRow::HubDisconnect
     };
 }
 
@@ -440,6 +449,8 @@ pub enum KeyboardFor {
     RommPort,
     AchUser,
     AchPassword { user: String },
+    HubAddress,
+    HubCode,
 }
 
 pub struct NetLegends {
@@ -8417,6 +8428,7 @@ impl App {
             self.marked = true;
             self.playing_since = None;
         }
+        self.hold_downloads();
         self.phase = Phase::Inserting {
             cart,
             t: 0.0,
@@ -11150,6 +11162,7 @@ impl App {
             KeyboardFor::AchUser | KeyboardFor::AchPassword { .. } => {
                 self.ach_keyboard_done(task, text)
             }
+            KeyboardFor::HubAddress | KeyboardFor::HubCode => self.hub_keyboard_done(task, text),
             KeyboardFor::RommServer => {
                 self.romm.server = text.trim().to_string();
                 self.keyboard = None;

@@ -214,7 +214,13 @@ fn the_rows_run_in_the_order_the_user_chose() {
             QuickRow::TailLogOut,
             QuickRow::AchAccount,
             QuickRow::AchSaved,
-            QuickRow::AchLogOut
+            QuickRow::AchLogOut,
+            QuickRow::SaveHub,
+            QuickRow::HubPair,
+            QuickRow::HubAddress,
+            QuickRow::HubSync,
+            QuickRow::HubPairAgain,
+            QuickRow::HubDisconnect
         ]
     );
     for page in [
@@ -226,6 +232,7 @@ fn the_rows_run_in_the_order_the_user_chose() {
         &QuickRow::NETWORK[..],
         &QuickRow::ROMM[..],
         &QuickRow::SYNCTHING[..],
+        &QuickRow::SAVEHUB[..],
         &QuickRow::TAILSCALE[..],
         &QuickRow::ACHIEVEMENTS[..],
         &QuickRow::PLAY[..],

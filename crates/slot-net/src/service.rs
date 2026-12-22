@@ -2,12 +2,14 @@
 //! a snapshot of [`NetStatus`] each frame.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{NetConfig, Network};
-use crate::syncthing::{SyncEngine, GUI_PORT};
+use crate::savehub::{Gate, Hub, HubError, Link, Paired, Run, Synced, Who};
+use crate::syncthing::{HubPeer, SyncEngine, GUI_PORT};
 use crate::tailscale::{TailEngine, TailPoll};
 use crate::time::Clock;
 use crate::wifi::WifiDriver;
@@ -35,6 +37,14 @@ const PROBE_EVERY: Duration = Duration::from_secs(60);
 const PROBE_RETRY: Duration = Duration::from_secs(15);
 const TAIL_POLL_FAST: Duration = Duration::from_secs(2);
 const TAIL_POLL_SLOW: Duration = Duration::from_secs(30);
+
+/// How often SaveHub is asked for changes while nothing is running, and after a failure.
+const HUB_EVERY: Duration = Duration::from_secs(5 * 60);
+const HUB_RETRY: Duration = Duration::from_secs(60);
+/// How often SaveHub is looked for among Syncthing's devices while the Network page is open.
+const HUB_LOOK: Duration = Duration::from_secs(10);
+/// Turning off waits at most this long for the last saves to reach SaveHub.
+const HUB_LAST: Duration = Duration::from_millis(3500);
 
 static ONLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -102,6 +112,44 @@ pub enum TailState {
     Failed(String),
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum HubState {
+    #[default]
+    Off,
+    WaitingForWifi,
+    NotPaired,
+    Pairing,
+    /// The code did not work, and why.
+    PairFailed(String),
+    /// SaveHub no longer knows this device.
+    PairAgain,
+    /// Set to sync through Syncthing, which is off.
+    SyncthingOff,
+    /// Paused while a game is running.
+    Paused,
+    /// Syncthing has not reached SaveHub's yet.
+    Connecting,
+    Syncing,
+    Synced {
+        /// Saves with two versions, to be chosen between in SaveHub.
+        conflicts: usize,
+    },
+    Failed(String),
+}
+
+/// SaveHub, as its page shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HubView {
+    pub on: bool,
+    pub state: HubState,
+    /// Typed, or found through Syncthing.
+    pub address: Option<String>,
+    /// Looking for it among Syncthing's devices.
+    pub looking: bool,
+    pub paired: bool,
+    pub direct: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetStatus {
     pub wifi_on: bool,
@@ -125,6 +173,7 @@ pub struct NetStatus {
     pub online: bool,
     pub tailscale_on: bool,
     pub tail: TailState,
+    pub hub: HubView,
     /// Bumped on every change so screens know to redraw their text.
     pub generation: u64,
 }
@@ -168,6 +217,12 @@ enum Cmd {
     Shutdown(Sender<()>),
     SetTailscale(bool),
     TailLogout,
+    SetHub(bool),
+    SetHubAddress(String),
+    HubPair(String),
+    HubSync,
+    SetHubDirect(bool),
+    HubDisconnect,
 }
 
 /// What the network thread drives. On a device build these are the real radio, Syncthing,
@@ -177,6 +232,7 @@ pub struct Backends {
     pub sync: Box<dyn SyncEngine>,
     pub clock: Box<dyn Clock>,
     pub tail: Box<dyn TailEngine>,
+    pub hub: Arc<dyn Hub>,
     /// Can the internet be reached? Called only while Wi-Fi is connected.
     pub probe: Box<dyn Fn() -> bool + Send>,
     /// The name Tailscale gives this device.
@@ -202,6 +258,7 @@ pub fn tcp_probe() -> bool {
 pub struct Net {
     tx: Sender<Cmd>,
     status: Arc<Mutex<NetStatus>>,
+    gate: Arc<Gate>,
 }
 
 fn global() -> &'static Mutex<Option<Net>> {
@@ -232,6 +289,7 @@ impl Net {
             sync,
             clock,
             tail,
+            hub,
             probe,
             hostname,
         } = backends;
@@ -267,8 +325,10 @@ impl Net {
             online: false,
             tailscale_on: config.tailscale,
             tail: TailState::Off,
+            hub: HubView::default(),
             generation: 1,
         }));
+        let gate = Arc::new(Gate::new());
         let (tx, rx) = channel();
         let worker = Worker {
             root: root.to_path_buf(),
@@ -301,11 +361,23 @@ impl Net {
             probe,
             probe_at: None,
             probe_ok: false,
+            hub,
+            gate: gate.clone(),
+            hub_job: None,
+            hub_code: None,
+            hub_found: None,
+            hub_looked: None,
+            hub_ran: None,
+            hub_problem: None,
+            hub_peer: None,
+            hub_linked: false,
+            hub_conflicts: 0,
+            connected: Vec::new(),
         };
         let _ = std::thread::Builder::new()
             .name("slot-net".into())
             .spawn(move || worker.run(rx));
-        let net = Net { tx, status };
+        let net = Net { tx, status, gate };
         if let Ok(mut g) = global().lock() {
             *g = Some(net.clone());
         }
@@ -372,6 +444,8 @@ impl Net {
 
     /// A game is running (true) or the cart came out (false).
     pub fn playing(&self, playing: bool) {
+        // Straight away, not when the thread gets to it: nothing may land under a game.
+        self.gate.set_open(!playing);
         self.send(Cmd::Playing(playing))
     }
 
@@ -401,7 +475,33 @@ impl Net {
         self.send(Cmd::TailLogout)
     }
 
-    /// Stops Syncthing and Wi-Fi before slot powers off or restarts. Waits a few seconds.
+    pub fn set_savehub(&self, on: bool) {
+        self.send(Cmd::SetHub(on))
+    }
+
+    pub fn set_savehub_address(&self, address: &str) {
+        self.send(Cmd::SetHubAddress(address.to_string()))
+    }
+
+    /// Pairs with the code SaveHub shows for this device.
+    pub fn savehub_pair(&self, code: &str) {
+        self.send(Cmd::HubPair(code.to_string()))
+    }
+
+    pub fn savehub_sync(&self) {
+        self.send(Cmd::HubSync)
+    }
+
+    pub fn set_savehub_direct(&self, direct: bool) {
+        self.send(Cmd::SetHubDirect(direct))
+    }
+
+    pub fn savehub_disconnect(&self) {
+        self.send(Cmd::HubDisconnect)
+    }
+
+    /// Sends the last saves to SaveHub, then stops Syncthing and Wi-Fi, before slot powers off
+    /// or restarts. Waits a few seconds.
     pub fn shutdown(&self) {
         let (tx, rx) = channel();
         if self.tx.send(Cmd::Shutdown(tx)).is_ok() {
@@ -447,6 +547,28 @@ struct Pending {
     shook: bool,
 }
 
+/// Something asked of SaveHub, on a thread of its own so Wi-Fi and link play never wait.
+struct HubJob {
+    done: Receiver<HubDone>,
+    stop: Arc<AtomicBool>,
+    kind: HubKind,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum HubKind {
+    Find,
+    Pair,
+    Sync,
+    Tell,
+}
+
+enum HubDone {
+    Found(Option<String>),
+    Paired(String, Result<Paired, HubError>),
+    Synced(Result<Synced, HubError>),
+    Told,
+}
+
 struct Worker {
     root: PathBuf,
     config: NetConfig,
@@ -479,6 +601,23 @@ struct Worker {
     probe: Box<dyn Fn() -> bool + Send>,
     probe_at: Option<Instant>,
     probe_ok: bool,
+    hub: Arc<dyn Hub>,
+    gate: Arc<Gate>,
+    hub_job: Option<HubJob>,
+    /// A code typed and not yet sent.
+    hub_code: Option<String>,
+    /// Found through Syncthing, and not paired with yet.
+    hub_found: Option<String>,
+    hub_looked: Option<Instant>,
+    /// When the last sync ended; None makes the next one due now.
+    hub_ran: Option<Instant>,
+    hub_problem: Option<HubState>,
+    /// What SaveHub wants shared through Syncthing, once its plan has said.
+    hub_peer: Option<HubPeer>,
+    hub_linked: bool,
+    hub_conflicts: usize,
+    /// Syncthing devices connected at the last poll.
+    connected: Vec<String>,
 }
 
 impl Worker {
@@ -493,6 +632,7 @@ impl Worker {
             let period = if self.busy() { FAST } else { SLOW };
             match rx.recv_timeout(period) {
                 Ok(Cmd::Shutdown(done)) => {
+                    self.last_sync();
                     self.stop_tail();
                     self.stop_sync();
                     self.stop_wifi();
@@ -517,6 +657,8 @@ impl Worker {
             || self.scan_asked.is_some()
             || self.scan_wanted.is_some()
             || (self.sync_started.is_some() && !self.sync_ready)
+            || self.hub_job.is_some()
+            || self.hub_code.is_some()
             || (self.tail_started && !matches!(lock(&self.status).tail, TailState::Running { .. }))
     }
 
@@ -635,7 +777,15 @@ impl Worker {
                 self.config.retroarch_saves = on;
                 self.save();
             }
-            Cmd::Playing(p) => self.playing = p,
+            Cmd::Playing(p) => {
+                if p {
+                    self.stop_hub_sync();
+                } else if self.playing {
+                    // The cart just came out: its save goes up now.
+                    self.hub_ran = None;
+                }
+                self.playing = p;
+            }
             Cmd::Watching(w) => {
                 self.watching = w;
                 if w && self.sync_ready {
@@ -644,6 +794,7 @@ impl Worker {
             }
             Cmd::Hold(done) => {
                 self.held = true;
+                self.stop_hub_job();
                 self.stop_tail();
                 self.stop_sync();
                 self.stop_wifi();
@@ -661,6 +812,40 @@ impl Worker {
                     self.tail_poll_at = None;
                 }
             }
+            Cmd::SetHub(on) => {
+                self.config.savehub = on;
+                self.hub_code = None;
+                self.reset_hub();
+                self.save();
+            }
+            Cmd::SetHubAddress(address) => {
+                self.config.savehub_address = address;
+                self.reset_hub();
+                self.save();
+            }
+            Cmd::HubPair(code) => {
+                self.stop_hub_job();
+                self.hub_problem = None;
+                self.hub_code = Some(code);
+            }
+            Cmd::HubSync => {
+                self.hub_ran = None;
+                if self.sync_ready && !self.config.savehub_direct {
+                    self.sync.scan();
+                    self.sync_poll_at = None;
+                }
+            }
+            Cmd::SetHubDirect(direct) => {
+                self.config.savehub_direct = direct;
+                if !direct {
+                    // Choosing Syncthing means wanting it on.
+                    self.config.syncthing = true;
+                    self.sync_failed = None;
+                }
+                self.reset_hub();
+                self.save();
+            }
+            Cmd::HubDisconnect => self.disconnect_hub(),
             Cmd::Shutdown(_) => unreachable!("handled in run"),
         }
     }
@@ -773,6 +958,347 @@ impl Worker {
         self.reconcile_time();
         self.reconcile_sync();
         self.reconcile_tail();
+        self.reconcile_hub();
+    }
+
+    fn hub_link(&self) -> Option<Link> {
+        (!self.config.savehub_token.is_empty()).then(|| Link {
+            address: self.config.savehub_address.clone(),
+            token: self.config.savehub_token.clone(),
+            device: self.config.savehub_device.clone(),
+        })
+    }
+
+    fn who(&self) -> Who {
+        let id = lock(&self.status).device_id.clone();
+        Who {
+            model: crate::model(),
+            syncthing_id: id.filter(|_| self.config.syncthing),
+            direct: self.config.savehub_direct,
+        }
+    }
+
+    fn start_hub_job(
+        &mut self,
+        kind: HubKind,
+        job: impl FnOnce(&dyn Hub, Arc<AtomicBool>) -> HubDone + Send + 'static,
+    ) {
+        let (tx, done) = channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (hub, flag) = (self.hub.clone(), stop.clone());
+        let started = std::thread::Builder::new()
+            .name("slot-savehub".into())
+            .spawn(move || {
+                let _ = tx.send(job(&*hub, flag));
+            });
+        if started.is_ok() {
+            self.hub_job = Some(HubJob { done, stop, kind });
+        }
+    }
+
+    fn start_hub_sync(&mut self, link: Link, send_only: bool) {
+        let (root, who, gate) = (self.root.clone(), self.who(), self.gate.clone());
+        self.start_hub_job(HubKind::Sync, move |hub, stop| {
+            if !send_only {
+                low_priority();
+            }
+            let run = Run {
+                root,
+                who,
+                gate,
+                stop,
+                send_only,
+            };
+            HubDone::Synced(hub.sync(&link, &run))
+        });
+    }
+
+    /// Tells a running job to stop and forgets it. It ends at its next file, and whatever it
+    /// was writing is either whole or not there.
+    fn stop_hub_job(&mut self) {
+        if let Some(job) = self.hub_job.take() {
+            job.stop.store(true, Ordering::Relaxed);
+            self.hub_ran = None;
+        }
+    }
+
+    fn stop_hub_sync(&mut self) {
+        if self
+            .hub_job
+            .as_ref()
+            .is_some_and(|j| j.kind == HubKind::Sync)
+        {
+            self.stop_hub_job();
+        }
+    }
+
+    fn reset_hub(&mut self) {
+        self.stop_hub_job();
+        self.hub_ran = None;
+        self.hub_problem = None;
+        self.hub_peer = None;
+        self.hub_linked = false;
+        self.hub_looked = None;
+    }
+
+    fn disconnect_hub(&mut self) {
+        let known = self.hub_problem != Some(HubState::PairAgain);
+        let link = self.hub_link().filter(|_| known);
+        self.reset_hub();
+        self.config.savehub_token.clear();
+        self.config.savehub_device.clear();
+        self.save();
+        if let Some(link) = link {
+            self.start_hub_job(HubKind::Tell, move |hub, _| {
+                hub.unpair(&link);
+                HubDone::Told
+            });
+        }
+    }
+
+    fn finish_hub_job(&mut self) {
+        let Some(job) = &self.hub_job else {
+            return;
+        };
+        let done = match job.done.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => HubDone::Synced(Err(HubError::Said("SaveHub sync failed".into()))),
+        };
+        self.hub_job = None;
+        match done {
+            HubDone::Told => {}
+            HubDone::Found(at) => {
+                self.hub_looked = Some(Instant::now());
+                self.hub_found = at;
+            }
+            HubDone::Paired(address, Ok(p)) => {
+                self.config.savehub_address = address;
+                self.config.savehub_token = p.token;
+                self.config.savehub_device = p.device;
+                self.reset_hub();
+                self.save();
+            }
+            HubDone::Paired(_, Err(e)) => {
+                self.hub_problem = Some(HubState::PairFailed(e.to_string()));
+            }
+            HubDone::Synced(result) => {
+                self.hub_ran = Some(Instant::now());
+                self.hub_problem = match result {
+                    Ok(s) => {
+                        self.hub_conflicts = s.conflicts;
+                        // A folder set-up that failed is worth another go each time.
+                        if s.peer != self.hub_peer || self.hub_problem.is_some() {
+                            self.hub_peer = s.peer;
+                            self.hub_linked = false;
+                        }
+                        s.reason.map(|why| match s.refused {
+                            0 | 1 => HubState::Failed(why),
+                            n => HubState::Failed(format!("{n} files not synced")),
+                        })
+                    }
+                    Err(HubError::NotPaired) => Some(HubState::PairAgain),
+                    Err(HubError::Stopped) => {
+                        self.hub_ran = None;
+                        None
+                    }
+                    Err(e) => Some(HubState::Failed(e.to_string())),
+                };
+            }
+        }
+    }
+
+    fn connected(&self) -> bool {
+        self.running && !self.held && lock(&self.status).ip().is_some()
+    }
+
+    fn reconcile_hub(&mut self) {
+        self.finish_hub_job();
+        let connected = self.connected();
+        if !connected {
+            self.stop_hub_job();
+            // Coming back to Wi-Fi is worth a sync of its own.
+            self.hub_ran = None;
+        } else if self.config.savehub {
+            self.pair_if_asked();
+            match self.hub_link() {
+                Some(link) => self.sync_hub(link),
+                None => self.look_for_hub(),
+            }
+        }
+        let view = self.hub_view(connected);
+        self.update(|s| s.hub = view);
+    }
+
+    /// Syncthing already knows where the other devices are, and one of them is SaveHub.
+    fn look_for_hub(&mut self) {
+        let due = self.hub_looked.is_none_or(|t| t.elapsed() > HUB_LOOK);
+        let wanted = self.watching && self.hub_address().is_none();
+        if !wanted || !due || !self.sync_ready || self.hub_job.is_some() {
+            return;
+        }
+        let hosts = self.sync.peers();
+        if hosts.is_empty() {
+            self.hub_looked = Some(Instant::now());
+            return;
+        }
+        self.start_hub_job(HubKind::Find, move |hub, _| {
+            HubDone::Found(hub.find(&hosts))
+        });
+    }
+
+    fn hub_address(&self) -> Option<String> {
+        Some(self.config.savehub_address.clone())
+            .filter(|a| !a.is_empty())
+            .or_else(|| self.hub_found.clone())
+    }
+
+    fn pair_if_asked(&mut self) {
+        if self.hub_job.is_some() || self.hub_code.is_none() {
+            return;
+        }
+        let (Some(address), Some(code)) = (self.hub_address(), self.hub_code.take()) else {
+            return;
+        };
+        if self.hub_link().is_none() {
+            // Syncthing if it is in use, or else directly. It can be changed afterwards.
+            self.config.savehub_direct = !self.config.syncthing || !self.sync.available();
+        }
+        let who = self.who();
+        self.start_hub_job(HubKind::Pair, move |hub, _| {
+            let done = hub.pair(&address, &code, &who);
+            HubDone::Paired(address, done)
+        });
+    }
+
+    fn sync_hub(&mut self, link: Link) {
+        let direct = self.config.savehub_direct;
+        if !direct {
+            self.link_hub_folders(&link);
+        }
+        let every = match self.hub_problem {
+            // Only a new code helps, so there is no use asking.
+            Some(HubState::PairAgain) => return,
+            Some(_) => HUB_RETRY,
+            None => HUB_EVERY,
+        };
+        let due = self.hub_ran.is_none_or(|t| t.elapsed() > every);
+        let playing = self.playing || !self.gate.is_open();
+        if due && self.hub_job.is_none() && !(direct && playing) {
+            self.start_hub_sync(link, false);
+        }
+    }
+
+    fn link_hub_folders(&mut self, link: &Link) {
+        if self.hub_linked || !self.sync_ready || self.hub_job.is_some() {
+            return;
+        }
+        let Some(peer) = self.hub_peer.clone() else {
+            return;
+        };
+        self.hub_linked = true;
+        let paused = self.playing && !self.config.sync_in_game;
+        let linked = if peer.id.is_empty() {
+            Err("SaveHub has no Syncthing".to_string())
+        } else if peer.folders.is_empty() {
+            Err("Finish setup in SaveHub".to_string())
+        } else {
+            self.sync.link_hub(&peer, paused).map_err(|e| {
+                eprintln!("slot-net: savehub: {e}");
+                "Could not share folders".to_string()
+            })
+        };
+        match linked {
+            Ok(changed) => {
+                self.sync_paused = None;
+                self.sync_poll_at = None;
+                if changed {
+                    let (link, who) = (link.clone(), self.who());
+                    self.start_hub_job(HubKind::Tell, move |hub, _| {
+                        hub.report(&link, &who, &peer);
+                        HubDone::Told
+                    });
+                }
+            }
+            Err(e) => self.hub_problem = Some(HubState::Failed(e)),
+        }
+    }
+
+    fn hub_view(&self, connected: bool) -> HubView {
+        HubView {
+            on: self.config.savehub,
+            state: self.hub_state(connected),
+            address: self.hub_address(),
+            looking: connected
+                && self.config.savehub
+                && self.config.syncthing
+                && self.hub_address().is_none()
+                && self.hub_looked.is_none(),
+            paired: !self.config.savehub_token.is_empty(),
+            direct: self.config.savehub_direct,
+        }
+    }
+
+    fn hub_state(&self, connected: bool) -> HubState {
+        let direct = self.config.savehub_direct;
+        let doing = self.hub_job.as_ref().map(|j| j.kind);
+        let syncing = doing == Some(HubKind::Sync);
+        if !self.config.savehub {
+            return HubState::Off;
+        }
+        if !connected {
+            return HubState::WaitingForWifi;
+        }
+        if self.hub_code.is_some() || doing == Some(HubKind::Pair) {
+            return HubState::Pairing;
+        }
+        if let (Some(p), false) = (&self.hub_problem, syncing) {
+            return p.clone();
+        }
+        if self.config.savehub_token.is_empty() {
+            return HubState::NotPaired;
+        }
+        if !direct && !self.config.syncthing {
+            return HubState::SyncthingOff;
+        }
+        if self.playing && (direct || !self.config.sync_in_game) {
+            return HubState::Paused;
+        }
+        if syncing || self.hub_ran.is_none() {
+            return HubState::Syncing;
+        }
+        let synced = HubState::Synced {
+            conflicts: self.hub_conflicts,
+        };
+        if direct {
+            return synced;
+        }
+        let there = self
+            .hub_peer
+            .as_ref()
+            .is_some_and(|p| self.connected.contains(&p.id));
+        match lock(&self.status).sync.clone() {
+            SyncState::Failed(e) => HubState::Failed(e),
+            SyncState::Missing => HubState::Failed("Syncthing is not on this card".into()),
+            SyncState::Running { busy: true, .. } => HubState::Syncing,
+            _ if there => synced,
+            _ => HubState::Connecting,
+        }
+    }
+
+    /// Turning off with a cart in leaves it in, so this is when its save goes up.
+    fn last_sync(&mut self) {
+        self.finish_hub_job();
+        self.stop_hub_job();
+        let well = self.config.savehub && self.config.savehub_direct && self.hub_problem.is_none();
+        let Some(link) = self.hub_link().filter(|_| well && self.connected()) else {
+            return;
+        };
+        self.start_hub_sync(link, true);
+        if let Some(job) = self.hub_job.take() {
+            let _ = job.done.recv_timeout(HUB_LAST);
+            job.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Checks the internet now and then while Wi-Fi is connected.
@@ -1062,6 +1588,7 @@ impl Worker {
         }
         self.sync_poll_at = Some(Instant::now());
         let poll = self.sync.poll().unwrap_or_default();
+        self.connected = poll.connected;
         let state = match (want_paused, poll.error) {
             (true, _) => SyncState::Paused,
             (false, Some(e)) => SyncState::Failed(e),
@@ -1071,6 +1598,21 @@ impl Worker {
             },
         };
         self.update(|s| s.sync = state);
+    }
+}
+
+/// Games come first; hashing saves gets what is left over.
+fn low_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        }
+        // SAFETY: PRIO_PROCESS (0) on 0, which on Linux is the calling thread alone. Failure
+        // only leaves it at nice 0.
+        unsafe {
+            setpriority(0, 0, 10);
+        }
     }
 }
 
@@ -1317,6 +1859,77 @@ mod tests {
         });
         net.set_tailscale(false);
         wait(&net, "off", |s| s.tail == TailState::Off && !s.tailscale_on);
+        net.shutdown();
+    }
+
+    fn on_wifi_with_savehub(d: &Path) -> Net {
+        let net = start(d);
+        net.playing(false);
+        net.set_savehub(true);
+        wait(&net, "waiting", |s| s.hub.state == HubState::WaitingForWifi);
+        net.join("Coffee Shop", "", false);
+        wait(&net, "not paired", |s| s.hub.state == HubState::NotPaired);
+        net
+    }
+
+    #[test]
+    fn savehub_is_found_through_syncthing_and_then_syncs_through_it() {
+        let d = crate::testdir::TestDir::new("net");
+        let net = on_wifi_with_savehub(d.path());
+        assert_eq!(net.status().hub.address, None);
+        net.set_syncthing(true);
+        let s = wait(&net, "found", |s| s.hub.address.is_some());
+        assert_eq!(s.hub.address.as_deref(), Some("192.168.1.10:8080"));
+        net.savehub_pair("000000");
+        wait(
+            &net,
+            "refused",
+            |s| matches!(&s.hub.state, HubState::PairFailed(e) if e.contains("code")),
+        );
+        net.savehub_pair(crate::savehub::SIM_CODE);
+        let s = wait(&net, "synced", |s| {
+            s.hub.state == HubState::Synced { conflicts: 0 }
+        });
+        assert!(s.hub.paired && !s.hub.direct);
+        let c = NetConfig::load(d.path());
+        assert_eq!(c.savehub_token, "sim-token");
+        assert_eq!(c.savehub_address, "192.168.1.10:8080");
+        net.set_syncthing(false);
+        wait(&net, "says so", |s| s.hub.state == HubState::SyncthingOff);
+        net.set_savehub_direct(true);
+        wait(&net, "direct", |s| {
+            s.hub.direct && s.hub.state == HubState::Synced { conflicts: 0 }
+        });
+        net.set_savehub_direct(false);
+        let s = wait(&net, "back", |s| {
+            matches!(s.hub.state, HubState::Synced { .. }) && !s.hub.direct
+        });
+        assert!(s.syncthing_on, "choosing Syncthing turns it on");
+        net.savehub_disconnect();
+        wait(&net, "gone", |s| s.hub.state == HubState::NotPaired);
+        assert!(NetConfig::load(d.path()).savehub_token.is_empty());
+        net.shutdown();
+    }
+
+    #[test]
+    fn savehub_without_syncthing_takes_an_address_and_pauses_for_games() {
+        let d = crate::testdir::TestDir::new("net");
+        let net = on_wifi_with_savehub(d.path());
+        net.set_savehub_address("nas:8080");
+        net.savehub_pair(crate::savehub::SIM_CODE);
+        let s = wait(&net, "synced", |s| {
+            matches!(s.hub.state, HubState::Synced { .. })
+        });
+        assert!(s.hub.direct, "with Syncthing off it goes direct");
+        net.playing(true);
+        wait(&net, "paused", |s| s.hub.state == HubState::Paused);
+        net.playing(false);
+        wait(&net, "again", |s| {
+            matches!(s.hub.state, HubState::Synced { .. })
+        });
+        net.set_savehub(false);
+        let s = wait(&net, "off", |s| s.hub.state == HubState::Off);
+        assert!(s.hub.paired, "off is not disconnected");
         net.shutdown();
     }
 

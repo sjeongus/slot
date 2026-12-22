@@ -1,4 +1,4 @@
-//! What slot's own network features (Syncthing, Tailscale, RetroAchievements) need from the
+//! What slot's own network features (Syncthing, SaveHub, Tailscale, RetroAchievements) need from the
 //! UI, drawn the way upstream's quick menu and pairing screen draw theirs: status text for
 //! their rows, and an info screen with a QR code for a device ID or a login link.
 //!
@@ -8,7 +8,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use slot_net::{NetStatus, SyncState, TailState};
+use slot_net::{HubState, NetStatus, SyncState, TailState};
 
 use crate::draw::{Canvas, Draw, TexId};
 use crate::network_menu::{pair_text_width, PAIR_GAP, PAIR_QR, PAIR_TOP, PAIR_X};
@@ -226,6 +226,25 @@ pub fn sync_text(status: &NetStatus) -> String {
         SyncState::Running { devices: 1, .. } => "1 device".into(),
         SyncState::Running { devices, .. } => format!("{devices} devices"),
         SyncState::Failed(e) => e.clone(),
+    }
+}
+
+/// SaveHub's state, short enough for its row.
+pub fn hub_text(status: &NetStatus) -> String {
+    match &status.hub.state {
+        HubState::Off => "Off".into(),
+        HubState::WaitingForWifi => "Waiting for Wi-Fi".into(),
+        HubState::NotPaired => "Not paired".into(),
+        HubState::Pairing => "Pairing".into(),
+        HubState::PairFailed(e) | HubState::Failed(e) => e.clone(),
+        HubState::PairAgain => "Pair again".into(),
+        HubState::SyncthingOff => "Syncthing is off".into(),
+        HubState::Paused => "Paused while playing".into(),
+        HubState::Connecting => "Connecting".into(),
+        HubState::Syncing => "Syncing".into(),
+        HubState::Synced { conflicts: 0 } => "Up to date".into(),
+        HubState::Synced { conflicts: 1 } => "1 conflict in SaveHub".into(),
+        HubState::Synced { conflicts } => format!("{conflicts} conflicts in SaveHub"),
     }
 }
 
